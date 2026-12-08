@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from .btree import BTreeError
 from .storage import Dataset, DatasetStore, StorageError
+from .wal import FRAME_HEADER_SIZE, WalParseResult
 
 DATA_DIR = os.environ.get("APP_DATA_DIR", "/data")
 DEFAULT_TABLE = "meter"
@@ -50,6 +51,56 @@ class HistoryOut(BaseModel):
     wal: WalStatus
 
 
+class OwnerOut(BaseModel):
+    kind: str = Field(description="table, index, or none when the page has no owner")
+    name: str | None = Field(default=None, description="table or index name")
+    detail: str | None = Field(
+        default=None,
+        description="why there is no owner: free, unallocated, or untracked",
+    )
+
+
+class PageWriteOut(BaseModel):
+    page_no: int
+    frame_count: int = Field(description="frames of this transaction writing the page")
+    wal_bytes: int = Field(description="frame header + page image, once per frame")
+
+
+class WriteGroupOut(BaseModel):
+    owner_before: OwnerOut
+    owner_after: OwnerOut
+    frame_count: int
+    wal_bytes: int
+    pages: list[PageWriteOut]
+
+
+class OwnershipChangeOut(BaseModel):
+    page_no: int
+    owner_before: OwnerOut
+    owner_after: OwnerOut
+    frame_count: int
+    wal_bytes: int
+
+
+class TransactionOut(BaseModel):
+    first_frame: int
+    last_frame: int
+    frame_count: int
+
+
+class CommitWriteReportOut(BaseModel):
+    dataset_id: str
+    commit_frame: int
+    transaction: TransactionOut
+    page_size: int
+    frame_header_bytes: int
+    frame_bytes: int = Field(description="frame_header_bytes + page_size, per frame")
+    total_wal_bytes: int
+    groups: list[WriteGroupOut]
+    ownership_changes: list[OwnershipChangeOut]
+    wal: WalStatus
+
+
 class _State:
     """Module-level holder populated during the FastAPI lifespan."""
 
@@ -69,9 +120,10 @@ app = FastAPI(
     title="仪表倍率 WAL 核查服务",
     description=(
         "接收检查点后的 SQLite 主库备份与一轮未检查点 WAL，"
-        "按仪表号还原每次已提交的倍率变动（提交帧号与前后值）。"
+        "按仪表号还原每次已提交的倍率变动（提交帧号与前后值），"
+        "并可按提交帧诊断该事务的 WAL 写量在表/索引间的分布。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -156,24 +208,85 @@ def get_history(
             for entry in history.changes
         ],
         commit_frames=list(history.commit_frames),
-        wal=WalStatus(
-            intact=history.intact,
-            error_kind=history.error_kind,
-            error_detail=history.error_detail,
-            error_frame_index=history.error_frame_index,
-            last_verified_commit_frame=history.last_verified_commit_frame,
-            frames_verified=history.frames_verified,
-            total_frames_in_file=(
-                -(-(wal_result.total_bytes - 32) // (24 + wal_result.page_size))
-                if wal_result.page_size
-                else None
-            ),
-            valid_bytes=wal_result.valid_bytes,
-            total_bytes=wal_result.total_bytes,
-            uncommitted_frames_after_last_commit=(
-                history.uncommitted_frames_after_last_commit
-            ),
+        wal=_wal_status(wal_result, history.uncommitted_frames_after_last_commit),
+    )
+
+
+@app.get(
+    "/api/datasets/{dataset_id}/commits/{commit_frame}/write-report",
+    response_model=CommitWriteReportOut,
+)
+def get_commit_write_report(dataset_id: str, commit_frame: int):
+    dataset = state.store.get(dataset_id)
+    report, wal_result = state.store.commit_write_report(dataset, commit_frame)
+    uncommitted = (
+        len(wal_result.frames) - (wal_result.last_verified_commit_frame or 0)
+        if wal_result.frames
+        else 0
+    )
+    return CommitWriteReportOut(
+        dataset_id=dataset.dataset_id,
+        commit_frame=report.commit_frame,
+        transaction=TransactionOut(
+            first_frame=report.first_frame,
+            last_frame=report.commit_frame,
+            frame_count=report.frame_count,
         ),
+        page_size=report.page_size,
+        frame_header_bytes=FRAME_HEADER_SIZE,
+        frame_bytes=report.frame_bytes,
+        total_wal_bytes=report.total_wal_bytes,
+        groups=[
+            WriteGroupOut(
+                owner_before=_owner_payload(group.owner_before),
+                owner_after=_owner_payload(group.owner_after),
+                frame_count=group.frame_count,
+                wal_bytes=group.wal_bytes,
+                pages=[
+                    PageWriteOut(
+                        page_no=page.page_no,
+                        frame_count=page.frame_count,
+                        wal_bytes=page.wal_bytes,
+                    )
+                    for page in group.pages
+                ],
+            )
+            for group in report.groups
+        ],
+        ownership_changes=[
+            OwnershipChangeOut(
+                page_no=change.page_no,
+                owner_before=_owner_payload(change.owner_before),
+                owner_after=_owner_payload(change.owner_after),
+                frame_count=change.frame_count,
+                wal_bytes=change.wal_bytes,
+            )
+            for change in report.ownership_changes
+        ],
+        wal=_wal_status(wal_result, uncommitted),
+    )
+
+
+def _owner_payload(owner) -> OwnerOut:
+    return OwnerOut(kind=owner.kind, name=owner.name, detail=owner.detail)
+
+
+def _wal_status(wal_result: WalParseResult, uncommitted_frames: int) -> WalStatus:
+    return WalStatus(
+        intact=wal_result.intact,
+        error_kind=wal_result.error_kind,
+        error_detail=wal_result.error_detail,
+        error_frame_index=wal_result.error_frame_index,
+        last_verified_commit_frame=wal_result.last_verified_commit_frame,
+        frames_verified=len(wal_result.frames),
+        total_frames_in_file=(
+            -(-(wal_result.total_bytes - 32) // (24 + wal_result.page_size))
+            if wal_result.page_size
+            else None
+        ),
+        valid_bytes=wal_result.valid_bytes,
+        total_bytes=wal_result.total_bytes,
+        uncommitted_frames_after_last_commit=uncommitted_frames,
     )
 
 

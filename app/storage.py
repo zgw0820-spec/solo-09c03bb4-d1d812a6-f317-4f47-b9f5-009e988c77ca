@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .btree import HistoryAnalyzer, HistoryResult, TableInfo, introspect_table
+from .report import CommitWriteReport, build_commit_write_report
 from .wal import WalParseResult, parse_wal
 
 BACKUP_NAME = "main.db"
@@ -155,6 +156,47 @@ class DatasetStore:
             while len(self._cache_order) > self._cache_max:
                 self._cache.pop(self._cache_order.pop(0), None)
         return result
+
+    def commit_write_report(
+        self, dataset: Dataset, commit_frame: int
+    ) -> tuple[CommitWriteReport, WalParseResult]:
+        """WAL write report for one verified commit frame's transaction.
+
+        Only complete transactions inside the contiguous valid prefix are
+        eligible; commits before a damaged tail stay queryable.  The
+        analysis reads the backup through the WAL overlay and never makes a
+        temporary copy of the database.
+        """
+        wal = self.parse_wal(dataset)
+        if commit_frame not in wal.commit_frames:
+            raise StorageError(_commit_frame_problem(wal, commit_frame))
+        report = build_commit_write_report(
+            dataset.backup_path,
+            dataset.db_page_size,
+            dataset.db_reserved,
+            wal,
+            commit_frame,
+        )
+        return report, wal
+
+
+def _commit_frame_problem(wal: WalParseResult, commit_frame: int) -> str:
+    if not wal.frames:
+        detail = "the WAL has no valid frames, so no commit can be reported"
+    elif commit_frame < 1 or commit_frame > wal.frames[-1].index:
+        detail = (
+            f"frame {commit_frame} is outside the contiguous valid prefix "
+            f"(frames 1..{wal.frames[-1].index})"
+        )
+        if wal.error_kind:
+            detail += f"; the WAL is {wal.error_kind} at frame {wal.error_frame_index}"
+    else:
+        detail = f"frame {commit_frame} is not a commit frame"
+    if wal.last_verified_commit_frame is not None:
+        detail += f"; last verified commit frame is {wal.last_verified_commit_frame}"
+    elif wal.frames:
+        detail += "; the valid prefix contains no commit frame"
+    return detail
 
 
 def read_db_header(path: Path) -> tuple[int, int]:

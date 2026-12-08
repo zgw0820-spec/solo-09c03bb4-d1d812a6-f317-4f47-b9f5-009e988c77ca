@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import make_wal_database
+from tests.conftest import make_reuse_database, make_wal_database
 
 
 @pytest.fixture()
@@ -166,3 +166,130 @@ def test_originals_remain_byte_identical(client, fixtures):
     assert dataset.backup_path.read_bytes() == db_before
     assert dataset.wal_path.read_bytes() == wal_before
     assert not dataset.backup_path.with_name("backup.db-wal").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Commit write-report diagnostic endpoint
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def reuse_upload(client, tmp_path):
+    work = tmp_path / "reuse"
+    work.mkdir()
+    db_path, wal_path = make_reuse_database(work)
+    dataset = _upload(client, db_path, wal_path).json()
+    history = client.get(
+        f"/api/datasets/{dataset['dataset_id']}/history", params={"meter_no": "M-1001"}
+    ).json()
+    return dataset["dataset_id"], history["commit_frames"]
+
+
+def _write_report(client, dataset_id, commit_frame):
+    return client.get(f"/api/datasets/{dataset_id}/commits/{commit_frame}/write-report")
+
+
+def test_write_report_end_to_end(client, reuse_upload):
+    dataset_id, commit_frames = reuse_upload
+    big_commit = commit_frames[-1]  # the device-ledger transaction
+    resp = _write_report(client, dataset_id, big_commit)
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["commit_frame"] == big_commit
+    txn = payload["transaction"]
+    assert txn["last_frame"] == big_commit
+    assert txn["first_frame"] > commit_frames[-2]
+    assert txn["frame_count"] == txn["last_frame"] - txn["first_frame"] + 1
+    assert payload["frame_bytes"] == payload["frame_header_bytes"] + payload["page_size"]
+    assert payload["total_wal_bytes"] == txn["frame_count"] * payload["frame_bytes"]
+    assert sum(g["wal_bytes"] for g in payload["groups"]) == payload["total_wal_bytes"]
+    # Groups are sorted by descending write volume.
+    volumes = [g["wal_bytes"] for g in payload["groups"]]
+    assert volumes == sorted(volumes, reverse=True)
+    # The index-page-reuse flips name both sides.
+    flips = payload["ownership_changes"]
+    assert any(
+        f["owner_before"] == {"kind": "index", "name": "idx_device_zone", "detail": None}
+        and f["owner_after"] == {"kind": "table", "name": "device", "detail": None}
+        for f in flips
+    )
+    # Pages allocated from beyond the old end-of-file mark the missing side.
+    assert any(
+        f["owner_before"]["kind"] == "none"
+        and f["owner_before"]["detail"] == "unallocated"
+        and f["owner_before"]["name"] is None
+        for f in flips
+    )
+    assert payload["wal"]["intact"] is True
+    assert payload["wal"]["uncommitted_frames_after_last_commit"] == 1
+
+
+def test_write_report_rejects_non_commit_frame(client, reuse_upload):
+    dataset_id, commit_frames = reuse_upload
+    # Frame 1 is a commit; the frame right after the first commit belongs to
+    # the next transaction and is not itself a commit when it differs.
+    non_commit = None
+    history = client.get(
+        f"/api/datasets/{dataset_id}/history", params={"meter_no": "M-1001"}
+    ).json()
+    verified = history["wal"]["frames_verified"]
+    for candidate in range(1, verified + 1):
+        if candidate not in commit_frames:
+            non_commit = candidate
+            break
+    assert non_commit is not None
+    resp = _write_report(client, dataset_id, non_commit)
+    assert resp.status_code == 400
+    assert "not a commit frame" in resp.json()["detail"]
+
+
+def test_write_report_corrupt_tail_prefix_queryable_beyond_rejected(client, tmp_path):
+    work = tmp_path / "reuse-corrupt"
+    work.mkdir()
+    db_path, wal_path = make_reuse_database(work)
+    from scripts.wal_fixtures import corrupt_trailing_frame
+
+    corrupt_path = work / "corrupt.wal"
+    corrupt_path.write_bytes(corrupt_trailing_frame(wal_path.read_bytes()))
+    dataset_id = _upload(client, db_path, corrupt_path).json()["dataset_id"]
+    history = client.get(
+        f"/api/datasets/{dataset_id}/history", params={"meter_no": "M-1001"}
+    ).json()
+    wal = history["wal"]
+    assert wal["error_kind"] == "corrupted"
+    last_commit = wal["last_verified_commit_frame"]
+
+    ok = _write_report(client, dataset_id, last_commit)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["wal"]["intact"] is False
+
+    beyond = _write_report(client, dataset_id, wal["frames_verified"] + 1)
+    assert beyond.status_code == 400
+    detail = beyond.json()["detail"]
+    assert "outside the contiguous valid prefix" in detail
+    assert str(last_commit) in detail
+
+
+def test_write_report_unknown_dataset(client):
+    resp = client.get("/api/datasets/deadbeef/commits/1/write-report")
+    assert resp.status_code == 404
+
+
+def test_write_report_leaves_no_temp_files(client, reuse_upload):
+    dataset_id, commit_frames = reuse_upload
+    from app.main import state
+
+    dataset = state.store.get(dataset_id)
+    data_root = dataset.backup_path.parent.parent
+    before = {
+        path.relative_to(data_root): path.read_bytes()
+        for path in sorted(data_root.rglob("*"))
+        if path.is_file()
+    }
+    for commit in commit_frames:
+        resp = _write_report(client, dataset_id, commit)
+        assert resp.status_code == 200, resp.text
+    after = {
+        path.relative_to(data_root): path.read_bytes()
+        for path in sorted(data_root.rglob("*"))
+        if path.is_file()
+    }
+    assert before == after  # originals untouched, no temp copy left behind

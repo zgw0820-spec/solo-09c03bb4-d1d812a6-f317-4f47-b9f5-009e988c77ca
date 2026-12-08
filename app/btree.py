@@ -27,10 +27,22 @@ from .wal import Frame, WalParseResult
 
 BTREE_INTERIOR_TABLE = 0x05
 BTREE_LEAF_TABLE = 0x0D
+BTREE_INTERIOR_INDEX = 0x02
+BTREE_LEAF_INDEX = 0x0A
 
 
 class BTreeError(Exception):
     """A page belonging to the queried table cannot be decoded."""
+
+
+def page_header_base(page_no: int) -> int:
+    """Offset of the b-tree page header inside the page image.
+
+    Page 1 also carries the 100-byte database header, so its b-tree header
+    starts at byte 100; every other page starts at byte 0.  Cell *offsets*
+    stored in the pointer array are always absolute from the page start.
+    """
+    return 100 if page_no == 1 else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -142,6 +154,10 @@ class PageStore:
 
     def close(self) -> None:
         self._file.close()
+
+    def file_page_count(self) -> int:
+        """Whole pages currently in the backup file (read-only stat)."""
+        return self._db_path.stat().st_size // self.page_size
 
     def apply_frame(self, frame: Frame) -> None:
         self._overlay[frame.page_no] = frame.page_data
@@ -282,13 +298,15 @@ def _iter_leaf_rows(store: PageStore, root_page: int):
             raise BTreeError(f"cycle in b-tree at page {page_no}")
         seen.add(page_no)
         page = store.read_page(page_no)
-        page_type = page[0]
+        base = page_header_base(page_no)
+        page_type = page[base]
         if page_type == BTREE_LEAF_TABLE:
-            cell_count = struct.unpack(">H", page[3:5])[0]
+            cell_count = struct.unpack(">H", page[base + 3 : base + 5])[0]
             # The cell pointer array starts immediately after the 8-byte
-            # leaf header; page[8] (header length) marks where content begins.
+            # leaf header; page[base + 8] (header length) marks where
+            # content begins.
             pointers = [
-                struct.unpack(">H", page[8 + 2 * i : 10 + 2 * i])[0]
+                struct.unpack(">H", page[base + 8 + 2 * i : base + 10 + 2 * i])[0]
                 for i in range(cell_count)
             ]
             for cell_offset in pointers:
@@ -316,12 +334,12 @@ def _iter_leaf_rows(store: PageStore, root_page: int):
                 )
                 yield rowid, _decode_record(reader, serials)
         elif page_type == BTREE_INTERIOR_TABLE:
-            cell_count = struct.unpack(">H", page[3:5])[0]
-            right_most = struct.unpack(">I", page[8:12])[0]
+            cell_count = struct.unpack(">H", page[base + 3 : base + 5])[0]
+            right_most = struct.unpack(">I", page[base + 8 : base + 12])[0]
             children = [right_most]
             for i in range(cell_count):
                 ptr = struct.unpack(
-                    ">H", page[12 + 2 * i : 14 + 2 * i]
+                    ">H", page[base + 12 + 2 * i : base + 14 + 2 * i]
                 )[0]
                 children.append(struct.unpack(">I", page[ptr : ptr + 4])[0])
             stack.extend(reversed(children))

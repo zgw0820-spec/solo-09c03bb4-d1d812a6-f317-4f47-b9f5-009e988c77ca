@@ -10,7 +10,12 @@ Scenario for meter M-1001 (the maintenance team's case):
   txn 4  M-1001 updated twice in one
          transaction (1 -> 7 -> 1)      -> one entry, pre/post comparison only
   txn 5  delete M-3003, insert M-4004   -> missing-side markers demonstrated
-  txn 6  uncommitted M-1001 update      -> a checksum-valid frame with no
+  txn 6  the device-ledger commit that
+         blew up the WAL: delete 250
+         devices + insert 250 new ones
+         in one transaction             -> freed index pages get reused by
+                                           other b-trees (write-report demo)
+  txn 7  uncommitted M-1001 update      -> a checksum-valid frame with no
                                            commit frame, produced via tiny
                                            page-cache pressure, as a crash
                                            would leave behind
@@ -36,12 +41,22 @@ from pathlib import Path
 # Allow both ``python -m scripts.generate_demo`` and direct execution.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app.report import build_commit_write_report
+from app.storage import read_db_header
+from app.wal import parse_wal
 from scripts.wal_fixtures import corrupt_trailing_frame, truncate_after_last_commit
 
 TABLE_DDL = (
     "CREATE TABLE meter ("
     "meter_no TEXT PRIMARY KEY, "
     "multiplier REAL NOT NULL, "
+    "note TEXT)"
+)
+
+DEVICE_DDL = (
+    "CREATE TABLE device ("
+    "device_no TEXT PRIMARY KEY, "
+    "zone TEXT NOT NULL, "
     "note TEXT)"
 )
 
@@ -68,6 +83,13 @@ def build(outdir: Path) -> dict:
             ("M-3003", 3.0, "will be deleted"),
         ],
     )
+    # The device ledger whose bulk commit inflates the WAL.
+    con.execute(DEVICE_DDL)
+    con.execute("CREATE INDEX idx_device_zone ON device(zone)")
+    con.executemany(
+        "INSERT INTO device(device_no, zone, note) VALUES (?, ?, ?)",
+        [(f"D-{i:04d}", f"zone-{i % 7:02d}", f"note-{i}") for i in range(300)],
+    )
     con.commit()
     # Checkpoint and truncate so the backup represents a clean main database.
     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -88,7 +110,20 @@ def build(outdir: Path) -> dict:
     con.execute("INSERT INTO meter(meter_no, multiplier, note) VALUES ('M-4004', 4.0, 'new')")
     con.commit()  # txn 5b: insert
 
-    # txn 6: uncommitted write, forced into the WAL by cache pressure.
+    # txn 6: the device-ledger bulk commit that blows up the WAL.  Freed
+    # index pages are reused by other b-trees inside one transaction.
+    con.execute("BEGIN")
+    con.execute("DELETE FROM device WHERE device_no < 'D-0250'")
+    con.executemany(
+        "INSERT INTO device(device_no, zone, note) VALUES (?, ?, ?)",
+        [
+            (f"D-1{i:04d}", f"zone-{i % 3:02d}", f"replacement-{i}-" + "x" * 40)
+            for i in range(250)
+        ],
+    )
+    con.commit()
+
+    # txn 7: uncommitted write, forced into the WAL by cache pressure.
     con.execute("UPDATE meter SET multiplier=999.0 WHERE meter_no='M-1001'")
     con.execute(
         "SELECT count(*) FROM meter "
@@ -105,6 +140,25 @@ def build(outdir: Path) -> dict:
 
     shutil.rmtree(work)
 
+    # Locate the device-ledger bulk commit (the one whose freed index pages
+    # were reused by another b-tree) so the demo can query its write report.
+    page_size, reserved = read_db_header(backup)
+    wal = parse_wal(blob, db_page_size=page_size)
+    reuse_commit = None
+    reuse_report = None
+    for commit in wal.commit_frames:
+        report = build_commit_write_report(backup, page_size, reserved, wal, commit)
+        if any(
+            change.owner_before.kind == "index"
+            and change.owner_after.kind == "table"
+            for change in report.ownership_changes
+        ):
+            reuse_commit = commit
+            reuse_report = report
+            break
+    if reuse_report is None:
+        raise RuntimeError("fixture did not produce an index-page-reuse commit")
+
     expected = {
         "meter_no": "M-1001",
         "table": "meter",
@@ -119,6 +173,20 @@ def build(outdir: Path) -> dict:
             "M-4004": "first entry has old_state=missing (insert)",
         },
         "uncommitted_multiplier_ignored": 999.0,
+        "write_report_demo": {
+            "endpoint": "/api/datasets/{dataset_id}/commits/{commit_frame}/write-report",
+            "index_page_reuse_commit_frame": reuse_commit,
+            "transaction_frames": [reuse_report.first_frame, reuse_commit],
+            "transaction_wal_bytes": reuse_report.total_wal_bytes,
+            "ownership_changes": [
+                {
+                    "page_no": change.page_no,
+                    "before": _owner_label(change.owner_before),
+                    "after": _owner_label(change.owner_after),
+                }
+                for change in reuse_report.ownership_changes
+            ],
+        },
         "wal_fixtures": {
             "incoming.wal": "intact; trailing uncommitted frame ignored",
             "incoming.truncated.wal": "tail cut mid-frame after the last commit",
@@ -129,6 +197,12 @@ def build(outdir: Path) -> dict:
         json.dumps(expected, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return expected
+
+
+def _owner_label(owner) -> str:
+    if owner.kind == "none":
+        return f"none({owner.detail})"
+    return f"{owner.kind}:{owner.name}"
 
 
 def main() -> None:

@@ -8,6 +8,11 @@ history returned by the service:
 2. intact WAL        - delete of M-3003 and insert of M-4004 (missing sides)
 3. truncated WAL     - only the contiguous valid prefix, last verified commit
 4. checksum-corrupt WAL tail - same prefix rule, corruption explicitly marked
+5. commit write report - the device-ledger bulk commit: WAL bytes grouped by
+   page ownership before/after the commit, including index pages reused by
+   another b-tree mid-transaction
+6. corrupt WAL       - the last verified commit stays reportable, a frame
+   beyond the damaged tail is rejected
 """
 
 from __future__ import annotations
@@ -56,6 +61,17 @@ def call(base_url: str, method: str, path: str, fields: dict[str, Path] | None =
         raise SystemExit(f"HTTP {exc.code} for {method} {path}: {detail}") from exc
 
 
+def call_expect_error(base_url: str, method: str, path: str) -> tuple[int, dict]:
+    """Like ``call`` but returns (status, payload) for HTTP error responses."""
+    url = base_url.rstrip("/") + path
+    req = urlrequest.Request(url, method=method)
+    try:
+        with urlrequest.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except HTTPError as exc:  # pragma: no cover - demo helper
+        return exc.code, json.loads(exc.read().decode())
+
+
 def _print_history(title: str, payload: dict) -> None:
     print(f"\n=== {title} ===")
     wal = payload["wal"]
@@ -86,6 +102,54 @@ def _print_history(title: str, payload: dict) -> None:
             "coverage                        : prefix only, "
             f"last verified commit frame = {wal['last_verified_commit_frame']}, "
             f"{wal['frames_verified']}/{wal['total_frames_in_file']} frame(s) verified"
+        )
+
+
+def _owner_label(owner: dict) -> str:
+    if owner["kind"] == "none":
+        return f"none({owner['detail']})"
+    return f"{owner['kind']}:{owner['name']}"
+
+
+def _print_write_report(title: str, payload: dict) -> None:
+    print(f"\n=== {title} ===")
+    txn = payload["transaction"]
+    print(
+        f"commit frame {payload['commit_frame']}: transaction covers frames "
+        f"{txn['first_frame']}..{txn['last_frame']} ({txn['frame_count']} frames, "
+        f"{payload['frame_bytes']} bytes/frame incl. {payload['frame_header_bytes']}-byte "
+        f"frame header)"
+    )
+    print(f"total WAL bytes written by this transaction: {payload['total_wal_bytes']}")
+    print("groups by page ownership (before -> after):")
+    for group in payload["groups"]:
+        pages = ", ".join(
+            f"p{p['page_no']}" + (f"x{p['frame_count']}" if p["frame_count"] > 1 else "")
+            for p in group["pages"]
+        )
+        print(
+            f"  {_owner_label(group['owner_before'])} -> "
+            f"{_owner_label(group['owner_after'])}: "
+            f"{group['frame_count']} frame(s), {group['wal_bytes']} bytes [{pages}]"
+        )
+    if payload["ownership_changes"]:
+        print("ownership changes:")
+        for change in payload["ownership_changes"]:
+            print(
+                f"  page {change['page_no']}: {_owner_label(change['owner_before'])}"
+                f" -> {_owner_label(change['owner_after'])}"
+            )
+    wal = payload["wal"]
+    if wal["intact"]:
+        print("WAL status                      : intact")
+    else:
+        print(
+            "WAL status                      : {kind} at frame {frame}; "
+            "last verified commit frame {last}".format(
+                kind=wal["error_kind"],
+                frame=wal["error_frame_index"],
+                last=wal["last_verified_commit_frame"],
+            )
         )
 
 
@@ -148,6 +212,40 @@ def main() -> None:
         f"/api/datasets/{corrupt['dataset_id']}/history?meter_no=M-1001",
     )
     _print_history("CASE 4: WAL trailing frame checksum corrupted", corrupt_history)
+
+    # Case 5: commit write report - the device-ledger bulk commit that
+    # inflated the WAL, with index pages reused by another b-tree.
+    expected = json.loads((fixtures / "expected.json").read_text(encoding="utf-8"))
+    reuse_commit = expected["write_report_demo"]["index_page_reuse_commit_frame"]
+    report = call(
+        args.base_url, "GET",
+        f"/api/datasets/{dataset_id}/commits/{reuse_commit}/write-report",
+    )
+    _print_write_report(
+        f"CASE 5: write report of the device-ledger bulk commit "
+        f"(frame {reuse_commit}, index page reuse)",
+        report,
+    )
+
+    # Case 6: corrupt WAL - the last verified commit is still reportable,
+    # while a frame beyond the damaged tail is rejected.
+    last_verified = corrupt_history["wal"]["last_verified_commit_frame"]
+    corrupt_report = call(
+        args.base_url, "GET",
+        f"/api/datasets/{corrupt['dataset_id']}/commits/{last_verified}/write-report",
+    )
+    _print_write_report(
+        f"CASE 6a: corrupt WAL, last verified commit frame {last_verified} "
+        "still reportable",
+        corrupt_report,
+    )
+    beyond = corrupt_history["wal"]["frames_verified"] + 1
+    status, error = call_expect_error(
+        args.base_url, "GET",
+        f"/api/datasets/{corrupt['dataset_id']}/commits/{beyond}/write-report",
+    )
+    print(f"\n=== CASE 6b: frame {beyond} beyond the corrupt tail is rejected ===")
+    print(f"HTTP {status}: {error['detail']}")
 
     print("\nAll demo requests completed.")
 
