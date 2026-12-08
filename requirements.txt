@@ -1,0 +1,6 @@
+fastapi==0.165.2
+uvicorn[standard]==0.41.0
+python-multipart==0.0.27
+# test/demo clients use the standard library only; pytest is needed for tests
+pytest==9.0.2
+httpx==0.28.1

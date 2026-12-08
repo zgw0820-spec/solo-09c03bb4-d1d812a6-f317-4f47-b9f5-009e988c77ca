@@ -1,0 +1,33 @@
+services:
+  api:
+    build: .
+    image: wal-meter-audit:latest
+    container_name: wal-meter-audit
+    ports:
+      - "8000:8000"
+    volumes:
+      # Uploaded originals live on the host volume; the container never rewrites them.
+      - ./data:/data
+    environment:
+      APP_DATA_DIR: /data
+    restart: unless-stopped
+
+  demo-fixtures:
+    image: wal-meter-audit:latest
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./data:/data
+    environment:
+      DEMO_OUT: /data/demo
+      BASE_URL: http://api:8000
+    # One-shot jobs: generate fixtures, then call the API end to end.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        python -m scripts.generate_demo --out /data/demo
+        python -m scripts.run_demo --base-url http://api:8000 --fixture-dir /data/demo
+    profiles: ["demo"]
+    restart: "no"
